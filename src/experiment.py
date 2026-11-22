@@ -240,7 +240,8 @@ class RecoverDistributionAlignment:
             for pid in tqdm(items["pid"].unique(), desc="paraphrase personas"):
                 self.get_paraphrases(pid)
         return [
-            self._run_one(*t) for t in tqdm(self._tasks(strategy, items), desc=strategy)
+            self._run_one(*t)
+            for t in tqdm(self._tasks(strategy, items), desc=str(strategy))
         ]
 
     def _run_parallel(self, strategy: str, items: pd.DataFrame) -> list:
@@ -259,7 +260,7 @@ class RecoverDistributionAlignment:
                 tqdm(
                     ex.map(lambda t: self._run_one(*t), tasks),
                     total=len(tasks),
-                    desc=strategy,
+                    desc=str(strategy),
                 )
             )
 
