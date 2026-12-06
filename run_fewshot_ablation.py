@@ -10,8 +10,8 @@ load_dotenv()
 model_name = CloseModelSelection.gpt6_luna.value
 kate_models = None
 config = ExperimentConfig(
-    n_twins=5,
-    n_units=5,
+    n_twins=30,
+    n_units=35, # need to be <= 40 
     output_dir="./exports"
 )
 provider = LLMProvider(
@@ -24,9 +24,9 @@ provider = LLMProvider(
 )
 
 ablation = FewShotAblationConfig(
-    # shot_counts=(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 20, 25, 30),
-    shot_counts=(1, 2, 3, 4, 5),
-    property_shots=5,
+    shot_counts=(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 20, 25, 30),
+    # shot_counts=(1, 2, 3, 4, 5),
+    property_shots=10,
     properties=(
         "fewshot_self",
         "random_labels",
