@@ -1,21 +1,32 @@
-from .config import ExperimentConfig, LLMOut, CloseModelSelection, OpenModelSelection
+from .config import ExperimentConfig, LLMOut
 from .dataset import Twin2KDataset
-from .experiment import RecoverDistributionAlignment
+from .experiment import DistributionAlignmentExperiment
+from .fewshot_ablation import (
+    FewShotAblation,
+    FewShotAblationConfig,
+    KATESelector,
+    ShotCondition,
+    SyntheticShots,
+)
 from .metrics import DistributionMetrics
+from .multiseed import ModelComparison, MultiSeedEvaluation
 from .reporting import ResultsReporter
 from .strategies import Prompt, PromptStrategies
-from .llm_provider import LLMProvider
 
 __all__ = [
     "ExperimentConfig",
     "LLMOut",
     "Twin2KDataset",
-    "OpenModelSelection",
-    "CloseModelSelection",
-    "RecoverDistributionAlignment",
+    "DistributionAlignmentExperiment",
+    "FewShotAblation",
+    "FewShotAblationConfig",
+    "KATESelector",
+    "ShotCondition",
+    "SyntheticShots",
     "DistributionMetrics",
+    "ModelComparison",
+    "MultiSeedEvaluation",
     "ResultsReporter",
-    "LLMProvider",
     "Prompt",
     "PromptStrategies",
 ]
