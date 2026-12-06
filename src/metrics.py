@@ -15,7 +15,8 @@ class DistributionMetrics:
     Parameters
     ----------
     config : ExperimentConfig
-        Uses `prob_strategies`, `n_bootstrap`, `n_sim_reps` and `seed`.
+        Uses `n_bootstrap`, `n_sim_reps` and `seed`. Predictors whose calls all
+        return probabilities (`prompt_kind == "prob"`) are scored on the probability.
     unit : str
         Column identifying a question within a person.
 
@@ -55,7 +56,11 @@ class DistributionMetrics:
         boot = jsd[rng.integers(0, len(jsd), (self.config.n_bootstrap, len(jsd)))].mean(
             1
         )
-        r = pearsonr(p, h)[0] if len(p) > 2 and np.ptp(p) > 0 else np.nan
+        r = (
+            pearsonr(p, h)[0]
+            if len(p) > 2 and np.ptp(p) > 0 and np.ptp(h) > 0
+            else np.nan
+        )
         return dict(
             mean_MAE=float(np.abs(p - h).mean()),
             pattern_r=float(r),
@@ -68,7 +73,7 @@ class DistributionMetrics:
     def heterogeneity_metrics(pred: np.ndarray, human: np.ndarray) -> dict:
         return dict(
             het_wasserstein=float(wasserstein_distance(pred, human)),
-            het_sd_ratio=float(pred.std() / human.std()),
+            het_sd_ratio=float(pred.std() / human.std()) if human.std() > 0 else np.nan,
         )
 
     @staticmethod
@@ -89,7 +94,7 @@ class DistributionMetrics:
         )
 
     def strategy_shares(self, strategy: str, valid: pd.DataFrame) -> np.ndarray:
-        if strategy in self.config.prob_strategies:
+        if valid["prompt_kind"].eq("prob").all():
             cells = (
                 valid.groupby(["pid", self.unit])["value"]
                 .mean()

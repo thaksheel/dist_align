@@ -1,5 +1,4 @@
 from dataclasses import dataclass, field
-from enum import Enum
 
 
 @dataclass
@@ -9,26 +8,40 @@ class LLMOut:
     output_token: int
     model_name: str
     provider: str
+    reasoning_token: int = 0
 
 
-class OpenModelSelection(Enum):
-    tllama = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
-    qwen38_27b = "Qwen/Qwen3.8-27B"
-    llama31_8b = "meta-llama/Llama-3.1-8B-Instruct"
-    qwen25_7b = "Qwen/Qwen2.5-7B-Instruct"
-    qwen3_8b = "Qwen/Qwen3-8B"
-
-
-class CloseModelSelection(Enum):
-    gpt6_luna = "gpt-6-luna"
-    gpt6_sol = "gpt-6-sol"
-    gpt6_astra = "gpt-6-astra"
-    gpt56_sol = "gpt-5.6-sol"
-    gpt56_luna = "gpt-5.6-luna"
-    gpt56_terra = "gpt-5.6-terra"
-    opus55 = "claude-opus-5-5"
-    sonnet55 = "claude-sonnet-5-5"
-    haiku55 = "claude-haiku-5-5"
+def _product_groups() -> dict:
+    return {
+        "beverages": [
+            "fruit juice",
+            "fruit drinks",
+            "coffee",
+            "soft drinks",
+            "bottled water",
+        ],
+        "alcohol": ["beer"],
+        "snacks_sweets": [
+            "snacks",
+            "cookies",
+            "candy",
+            "bakery",
+            "ice cream",
+            "frozen novelties",
+        ],
+        "meals_pantry": [
+            "soup",
+            "cereal",
+            "frozen italian",
+            "frozen foods",
+            "refrigerated entrees",
+        ],
+        "dairy_eggs_produce": ["baby milk", "dairy", "yogurt", "eggs", "fresh fruit"],
+        "meat_deli": ["lunchmeat", "frankfurters", "bacon", "deli meats"],
+        "pet": ["cat food", "dog food"],
+        "household": ["detergents", "cleaning", "toilet", "paper towels", "batteries"],
+        "health": ["remedies"],
+    }
 
 
 def _category_blocks() -> dict:
@@ -58,7 +71,8 @@ def _category_blocks() -> dict:
 
 @dataclass
 class ExperimentConfig:
-    """Every setting for one experiment run, shared by all classes.
+    """Every experiment setting, shared by all classes. The LLM itself is
+    configured on LLMProvider.
 
     Parameters
     ----------
@@ -81,12 +95,16 @@ class ExperimentConfig:
         How pricing items are grouped into conditions.
     price_bins : tuple of (str, float, float)
         Label, lower and upper share of the regular price for each bin.
+    product_groups : dict of str to list of str
+        Broad product groups, each a list of keywords matched against the
+        product's category (ignoring case, spaces and punctuation). Products
+        that match no group are labelled "other".
     n_twins : int
         Twins in the test set.
     n_units : int or None
         Products (or questions) in the test set. None uses all.
     strategies : tuple of str
-        Strategies to run, in order. Choose from ("direct", "verbalized", "population", "fewshot_self", "knowledge_restriction", "paraphrase")
+        Strategies to run, in order.
     prob_strategies : tuple of str
         Strategies that return a probability rather than Yes/No.
     n_samples : int
@@ -100,7 +118,8 @@ class ExperimentConfig:
     knowledge_restriction_text : str
         Knowledge limits added in `knowledge_restriction`.
     json_mode : bool
-        Ask the provider for JSON output on probability prompts.
+        Part of the response-cache key for probability prompts (kept so earlier
+        caches stay valid); the prompts themselves ask for JSON.
     n_bootstrap : int
         Bootstrap draws for the JSD confidence interval.
     n_sim_reps : int
@@ -108,7 +127,7 @@ class ExperimentConfig:
     pilot_items : int
         Items per strategy in `pilot()`.
     max_workers : int
-        Parallel LLM calls (1 is used for "hf").
+        Threads used by `run(parallel=True)`. Keep sequential for local "hf" models.
     max_retries : int
         Retries per failed LLM call.
     cache_path : str or None
@@ -119,6 +138,8 @@ class ExperimentConfig:
         Also save every unique prompt, not only one example per strategy.
     seed : int
         Seed for test-set selection, few-shot examples and simulation.
+    seeds : tuple of int
+        Seeds used by MultiSeedEvaluation; each samples a different test set.
     """
 
     hf_name: str = "LLM-Digital-Twin/Twin-2K-500"
@@ -135,6 +156,7 @@ class ExperimentConfig:
         ("120-160%", 1.2, 1.6),
         ("180-200%", 1.8, 2.0),
     )
+    product_groups: dict = field(default_factory=_product_groups)
     n_twins: int = 20
     n_units: int | None = 10
 
@@ -157,9 +179,10 @@ class ExperimentConfig:
     n_sim_reps: int = 200
     pilot_items: int = 10
 
-    max_workers: int = 6
+    max_workers: int = 8
     max_retries: int = 2
     cache_path: str | None = "cache/llm_cache.jsonl"
     output_dir: str = "exports"
     save_all_prompts: bool = False
     seed: int = 42
+    seeds: tuple = tuple(range(10))

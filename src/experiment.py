@@ -1,18 +1,19 @@
 import threading
 import time
-import pandas as pd
-from tqdm import tqdm
 from concurrent.futures import ThreadPoolExecutor
+
+import pandas as pd
+from tqdm.auto import tqdm
 
 from .config import ExperimentConfig
 from .dataset import Twin2KDataset
 from .metrics import DistributionMetrics
+from .reporting import ResultsReporter
 from .strategies import Prompt, PromptStrategies
 from .utils import ResponseCache, stable_hash, task_rng
-from .llm_provider import LLMProvider
 
 
-class RecoverDistributionAlignment:
+class DistributionAlignmentExperiment:
     """Runs prompting strategies on the test set, evaluates them and saves the results.
 
     Parameters
@@ -24,7 +25,7 @@ class RecoverDistributionAlignment:
     strategies : PromptStrategies
         Prompt templates and parsers.
     provider : LLMProvider
-        Any object with `invoke(messages, json_mode) -> LLMOut` and
+        Any object with `invoke(messages) -> LLMOut` and
         `provider`, `model_name`, `temperature` attributes.
 
     Attributes
@@ -33,6 +34,8 @@ class RecoverDistributionAlignment:
         One row per LLM call.
     metrics : pandas.DataFrame
         One row per strategy, baseline and human retest.
+    group_results : pandas.DataFrame
+        The same metrics within each product group.
     ranking : pandas.DataFrame
         Strategies ranked by distributional fit.
     prompt_examples : dict
@@ -42,12 +45,15 @@ class RecoverDistributionAlignment:
 
     Methods
     -------
-    pilot(n_items=None)
+    pilot(n_items=None, parallel=False)
         Run a few items per strategy; returns parse-failure and mean-prediction summary.
-    run(strategies=None)
-        Run strategies (default: `config.strategies`) on the test set.
+    run(strategies=None, parallel=False)
+        Run strategies (default: `config.strategies`) on the test set, one call at a
+        time, or with `config.max_workers` threads when `parallel=True`.
     evaluate()
-        Compute `metrics` and `ranking`.
+        Compute `metrics`, `ranking` and `group_results`.
+    summary_tables()
+        The tables that MultiSeedEvaluation averages across seeds.
     save(tag=None)
         Write per-call results, summaries, prompt examples and plots.
     """
@@ -57,7 +63,7 @@ class RecoverDistributionAlignment:
         config: ExperimentConfig,
         dataset: Twin2KDataset,
         strategies: PromptStrategies,
-        provider: LLMProvider,
+        provider,
     ):
         self.config = config
         self.dataset = dataset
@@ -65,10 +71,9 @@ class RecoverDistributionAlignment:
         self.provider = provider
         self.metrics_engine = DistributionMetrics(config, dataset.unit)
         self.cache = ResponseCache(config.cache_path)
-        self.results = self.metrics = self.ranking = None
+        self.results = self.metrics = self.ranking = self.group_results = None
         self.prompt_examples, self.paraphrases, self.all_prompts = {}, {}, {}
         self.started_at = time.strftime("%Y-%m-%d %H:%M:%S")
-        self._lock = threading.Lock()
 
     @property
     def test_items(self) -> pd.DataFrame:
@@ -81,10 +86,6 @@ class RecoverDistributionAlignment:
             ref["pid"].isin(self.test_items["pid"])
             & ref[unit].isin(self.test_items[unit])
         ]
-
-    @property
-    def workers(self) -> int:
-        return 1 if self.provider.provider == "hf" else self.config.max_workers
 
     def call_llm(self, prompt: Prompt, sample_idx: int) -> dict:
         json_mode = self.config.json_mode and prompt.kind != "binary"
@@ -104,6 +105,7 @@ class RecoverDistributionAlignment:
                 response=hit["response"],
                 input_tokens=hit["input_tokens"],
                 output_tokens=hit["output_tokens"],
+                reasoning_tokens=hit.get("reasoning_tokens"),
                 cached=True,
                 latency_s=0.0,
                 error=None,
@@ -111,13 +113,12 @@ class RecoverDistributionAlignment:
         for attempt in range(self.config.max_retries + 1):
             start = time.time()
             try:
-                out = self.provider.invoke(
-                    messages=prompt.messages, json_mode=json_mode
-                )
+                out = self.provider.invoke(messages=prompt.messages)
                 rec = dict(
                     response=str(out.response),
                     input_tokens=out.input_token,
                     output_tokens=out.output_token,
+                    reasoning_tokens=getattr(out, "reasoning_token", None),
                 )
                 self.cache.set(key, rec)
                 return rec | dict(
@@ -130,45 +131,36 @@ class RecoverDistributionAlignment:
             response="",
             input_tokens=None,
             output_tokens=None,
+            reasoning_tokens=None,
             cached=False,
             latency_s=None,
             error=error,
         )
 
-    def n_calls_planned(self) -> int:
-        n = sum(
-            len(self.test_items) * self.strategies.n_calls(s)
-            for s in self.config.strategies
-        )
-        return n + self.test_items["pid"].nunique() * (
-            "paraphrase" in self.config.strategies
-        )
-
     def _remember(self, prompt: Prompt, response: str, **context) -> str:
         prompt_id = stable_hash(prompt.messages, 12)
-        with self._lock:
-            self.prompt_examples.setdefault(
-                prompt.strategy,
+        self.prompt_examples.setdefault(
+            prompt.strategy,
+            dict(
+                strategy=prompt.strategy,
+                kind=prompt.kind,
+                prompt_id=prompt_id,
+                system=prompt.system,
+                user=prompt.user,
+                response=response,
+                **context,
+            ),
+        )
+        if self.config.save_all_prompts:
+            self.all_prompts.setdefault(
+                prompt_id,
                 dict(
-                    strategy=prompt.strategy,
-                    kind=prompt.kind,
                     prompt_id=prompt_id,
+                    strategy=prompt.strategy,
                     system=prompt.system,
                     user=prompt.user,
-                    response=response,
-                    **context,
                 ),
             )
-            if self.config.save_all_prompts:
-                self.all_prompts.setdefault(
-                    prompt_id,
-                    dict(
-                        prompt_id=prompt_id,
-                        strategy=prompt.strategy,
-                        system=prompt.system,
-                        user=prompt.user,
-                    ),
-                )
         return prompt_id
 
     def get_paraphrases(self, pid: str) -> list[str]:
@@ -184,13 +176,6 @@ class RecoverDistributionAlignment:
             ]
             self.paraphrases[pid] = [variants[i % len(variants)] for i in range(k)]
         return self.paraphrases[pid]
-
-    def _tasks(self, strategy: str, items: pd.DataFrame) -> list:
-        return [
-            (strategy, row, s)
-            for _, row in items.iterrows()
-            for s in range(self.strategies.n_calls(strategy))
-        ]
 
     def _run_one(self, strategy: str, item: pd.Series, s: int) -> dict:
         pid, unit = item["pid"], item[self.dataset.unit]
@@ -220,6 +205,7 @@ class RecoverDistributionAlignment:
             pid=pid,
             **{self.dataset.unit: unit},
             product=item["product"],
+            product_group=item["product_group"],
             price=item["price"],
             price_ratio=item["price_ratio"],
             condition=item["condition"],
@@ -234,6 +220,13 @@ class RecoverDistributionAlignment:
             provider=self.provider.provider,
             model=self.provider.model_name,
         )
+
+    def _tasks(self, strategy: str, items: pd.DataFrame) -> list:
+        return [
+            (strategy, row, s)
+            for _, row in items.iterrows()
+            for s in range(self.strategies.n_calls(strategy))
+        ]
 
     def _run_sequential(self, strategy: str, items: pd.DataFrame) -> list:
         if strategy == "paraphrase":
@@ -275,6 +268,28 @@ class RecoverDistributionAlignment:
         results.insert(0, "call_id", range(len(results)))
         return results
 
+    def n_calls_planned(self) -> int:
+        n = sum(
+            len(self.test_items) * self.strategies.n_calls(s)
+            for s in self.config.strategies
+        )
+        return n + self.test_items["pid"].nunique() * (
+            "paraphrase" in self.config.strategies
+        )
+
+    def pilot(self, n_items: int | None = None, parallel: bool = False) -> pd.DataFrame:
+        items = self.test_items.sample(
+            n_items or self.config.pilot_items, random_state=self.config.seed
+        )
+        res = self._run(self.config.strategies, items, parallel)
+        summary = res.groupby("strategy", sort=False).agg(
+            parse_fail_rate=("parse_ok", lambda v: 1 - v.mean()),
+            errors=("error", "count"),
+            mean_predicted=("value", "mean"),
+        )
+        summary["human_rate"] = items["answer"].mean()
+        return summary
+
     def run(
         self, strategies: tuple | None = None, parallel: bool = False
     ) -> pd.DataFrame:
@@ -288,7 +303,24 @@ class RecoverDistributionAlignment:
             self.results, self.test_items, self.retest_items
         )
         self.ranking = self.metrics_engine.rank(self.metrics)
+        self.group_results = self.group_metrics()
         return self.metrics
+
+    def group_metrics(self) -> pd.DataFrame:
+        retest, frames = self.retest_items, []
+        for group, human in self.test_items.groupby("product_group"):
+            ids = human["product_id"]
+            frames.append(
+                self.metrics_engine.evaluate(
+                    self.results[self.results["product_id"].isin(ids)],
+                    human,
+                    retest[retest["product_id"].isin(ids)],
+                ).assign(product_group=group)
+            )
+        return pd.concat(frames).set_index("product_group", append=True)
+
+    def summary_tables(self) -> dict:
+        return {"metrics": self.metrics, "metrics_by_group": self.group_results}
 
     def condition_table(self) -> pd.DataFrame:
         return self.metrics_engine.condition_table(
@@ -302,5 +334,9 @@ class RecoverDistributionAlignment:
             errors=("error", "count"),
             input_tokens=("input_tokens", "sum"),
             output_tokens=("output_tokens", "sum"),
+            reasoning_tokens=("reasoning_tokens", "sum"),
             mean_latency_s=("latency_s", "mean"),
         )
+
+    def save(self, tag: str | None = None) -> str:
+        return ResultsReporter(self).save(tag)

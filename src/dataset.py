@@ -29,7 +29,8 @@ class Twin2KDataset:
         One row per participant, indexed by `pid`.
     items : pandas.DataFrame
         Ground-truth answers for the category, one row per person x question.
-        For marketing, adds product, price, price_ratio, condition and a 0/1 answer.
+        For marketing, adds product, product_group, price, price_ratio, condition
+        and a 0/1 answer.
     reference_items : pandas.DataFrame
         The same questions answered in the reference wave.
     test_items : pandas.DataFrame
@@ -47,8 +48,12 @@ class Twin2KDataset:
         Every block in the data with its category and counts.
     get_items(category, column)
         Generic rows for any category.
-    select_test_set(n_twins=None, n_units=None)
+    select_test_set(n_twins=None, n_units=None, seed=None)
         Random twins x units; defaults come from the config.
+    group_of(category)
+        Broad product group of a product category (`config.product_groups`).
+    nearest_demographic(pid)
+        The other twin whose Demographics answers match this twin's most often.
     build_persona(pid)
         Persona text for one twin.
     fewshot_pool(pid, exclude_unit)
@@ -59,7 +64,8 @@ class Twin2KDataset:
         self.config = config
         self.raw = self.items = self.reference_items = self.test_items = None
         self.report = {}
-        self._personas = {}
+        self._personas, self._nearest = {}, {}
+        self._demographics = None
 
     @property
     def is_pricing(self) -> bool:
@@ -216,19 +222,34 @@ class Twin2KDataset:
             f["price_ratio"] = (
                 np.round(f["price"] / f["regular_price"] / 0.2) * 0.2
             ).round(1)
+            f["product_group"] = f["category"].map(self.group_of)
             f["condition"] = {
                 "price_bin": f["price_ratio"].map(to_bin),
                 "price_level": f["price_ratio"],
                 "product": f["product_id"],
             }[self.config.condition_key]
 
+    def group_of(self, category) -> str:
+        c = norm_name(category)
+        return next(
+            (
+                g
+                for g, keys in self.config.product_groups.items()
+                if any(norm_name(k) in c for k in keys)
+            ),
+            "other",
+        )
+
     def select_test_set(
-        self, n_twins: int | None = None, n_units: int | None = None
+        self,
+        n_twins: int | None = None,
+        n_units: int | None = None,
+        seed: int | None = None,
     ) -> pd.DataFrame:
         cfg = self.config
         n_twins = n_twins or cfg.n_twins
         n_units = n_units or cfg.n_units
-        rng = np.random.default_rng(cfg.seed)
+        rng = np.random.default_rng(cfg.seed if seed is None else seed)
         pids = rng.choice(sorted(self.items["pid"].unique()), n_twins, replace=False)
         units = sorted(self.items[self.unit].unique())
         if n_units:
@@ -254,6 +275,31 @@ class Twin2KDataset:
                 )
             self._personas[pid] = text[: cfg.max_persona_chars]
         return self._personas[pid]
+
+    def demographics(self) -> pd.DataFrame:
+        if self._demographics is None:
+            rows = {}
+            for pid, blob in zip(self.raw["pid"], self.raw["wave1_3_persona_json"]):
+                rows[pid] = {
+                    clean_text(q["QuestionText"]): self._format_answer(q["Answers"])
+                    for block, q in iter_questions(to_json(blob))
+                    if norm_name(block) == "demographics" and q.get("Answers")
+                }
+            self._demographics = pd.DataFrame.from_dict(rows, orient="index")
+        return self._demographics
+
+    def nearest_demographic(self, pid: str) -> str:
+        if pid not in self._nearest:
+            demo = self.demographics()
+            candidates = demo.index[
+                demo.index.isin(self.reference_items["pid"]) & (demo.index != pid)
+            ]
+            matches = (demo.loc[candidates] == demo.loc[pid]).sum(axis=1)
+            best = matches[matches == matches.max()].index
+            self._nearest[pid] = sorted(best)[
+                task_rng(self.config.seed, "nearest", pid).integers(len(best))
+            ]
+        return self._nearest[pid]
 
     def fewshot_pool(self, pid: str, exclude_unit: str) -> pd.DataFrame:
         ref = self.reference_items

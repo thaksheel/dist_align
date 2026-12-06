@@ -9,7 +9,7 @@ import pandas as pd
 
 from .config import ExperimentConfig
 from .dataset import Twin2KDataset
-from .experiment import RecoverDistributionAlignment
+from .experiment import DistributionAlignmentExperiment
 from .metrics import DistributionMetrics
 from .strategies import PromptStrategies
 from .utils import task_rng
@@ -33,7 +33,10 @@ class FewShotAblationConfig:
     properties : tuple of str
         Property conditions to run:
         "random_labels"           same shots, purchase decisions replaced by coin flips
+        "flipped_labels"          same shots, every purchase decision reversed
         "other_persona"           true shots from a different, randomly chosen twin
+        "nearest_persona"         true shots from the twin whose demographics match
+                                  this twin's most closely
         "kate"                    the twin's shots for the products most similar to the
                                   target product (KATE retrieval)
         "synthetic"               synthetic products with synthetic labels
@@ -41,6 +44,12 @@ class FewShotAblationConfig:
         "fewshot_self"            the original `fewshot_self` strategy, exactly as in the
                                   main experiment (`config.fewshot_k` shots chosen by
                                   `Twin2KDataset.fewshot_pool`)
+    crowd_shot_counts : tuple of int
+        Shot counts for the crowd sweep, which asks how many decisions from
+        other people match `fewshot_self`. Empty to skip.
+    crowd_mode : {"many_people", "one_person"}
+        "many_people": each shot is one decision from a different random twin.
+        "one_person": all shots come from one random other twin (at most 39).
     synthetic_size : int
         Rows in the synthetic shot pool.
     synthetic_path : str
@@ -59,11 +68,15 @@ class FewShotAblationConfig:
     properties: tuple = (
         "fewshot_self",
         "random_labels",
+        "flipped_labels",
         "other_persona",
+        "nearest_persona",
         "kate",
         "synthetic",
         "synthetic_person_labels",
     )
+    crowd_shot_counts: tuple = (1, 2, 5, 10, 15, 20, 30, 40, 50)
+    crowd_mode: str = "many_people"
     synthetic_size: int = 100
     synthetic_path: str = "data/synthetic_shots.xlsx"
     kate_model: str = "sentence-transformers/all-MiniLM-L6-v2"
@@ -81,11 +94,11 @@ class ShotCondition:
         Label used in every output table.
     n_shots : int
         Demonstrations in the prompt (0 = zero-shot).
-    source : {"same", "other", "synthetic"}
+    source : {"same", "other", "nearest", "crowd", "synthetic"}
         Whose demonstrations are shown.
     selection : {"random", "kate", "original"}
         How demonstrations are chosen ("original" = `Twin2KDataset.fewshot_pool`).
-    labels : {"true", "random", "synthetic", "person"}
+    labels : {"true", "random", "flipped", "synthetic", "person"}
         Which purchase decisions the demonstrations carry.
     """
 
@@ -101,7 +114,9 @@ class ShotCondition:
 
 PROPERTY_CONDITIONS = {
     "random_labels": dict(labels="random"),
+    "flipped_labels": dict(labels="flipped"),
     "other_persona": dict(source="other"),
+    "nearest_persona": dict(source="nearest"),
     "kate": dict(selection="kate"),
     "synthetic": dict(source="synthetic", labels="synthetic"),
     "synthetic_person_labels": dict(source="synthetic", labels="person"),
@@ -264,7 +279,7 @@ class AblationMetrics(DistributionMetrics):
         return self.simulate_shares(cells)
 
 
-class FewShotAblation(RecoverDistributionAlignment):
+class FewShotAblation(DistributionAlignmentExperiment):
     """Ablation of `fewshot_self`: how many, whose, which, and what demonstrations.
 
     Every condition uses the `fewshot_self` prompt (probability answer) and
@@ -302,6 +317,11 @@ class FewShotAblation(RecoverDistributionAlignment):
         Every condition against every baseline and the human retest.
     property_effects : pandas.DataFrame
         Change of each property condition from the reference condition.
+    crowd_match : pandas.DataFrame
+        For each metric, the fewest crowd shots that are at least as good as
+        `fewshot_self` (or the reference when `fewshot_self` is not run).
+    group_results : pandas.DataFrame
+        All metrics within each product group.
 
     Methods
     -------
@@ -347,13 +367,7 @@ class FewShotAblation(RecoverDistributionAlignment):
         )
         self.kate = None
         if "kate" in ablation.properties:
-            encoder = encoder or (
-                TfidfEncoder()
-                if ablation.kate_model == "tfidf"
-                else ProductEncoder(
-                    ablation.kate_model, ablation.kate_device, ablation.kate_batch_size
-                )
-            )
+            encoder = encoder or self.build_encoder(ablation)
             products = (
                 pd.concat([dataset.items, dataset.reference_items])
                 .drop_duplicates("product_id")
@@ -361,13 +375,27 @@ class FewShotAblation(RecoverDistributionAlignment):
             )
             self.kate = KATESelector(products, encoder)
         ref = dataset.reference_items
+        self.by_pid = dict(tuple(ref.groupby("pid")))
+        self.all_pids = sorted(self.by_pid)
+        test_pids = dataset.test_items["pid"].unique()
         self.donors = {
             pid: task_rng(config.seed, "donor", pid).choice(
-                sorted(set(ref["pid"]) - {pid})
+                [p for p in self.all_pids if p != pid]
             )
-            for pid in dataset.test_items["pid"].unique()
+            for pid in test_pids
         }
+        if "nearest_persona" in ablation.properties:
+            self.nearest = {pid: dataset.nearest_demographic(pid) for pid in test_pids}
         self.main_results = self.vs_baselines = self.property_effects = None
+        self.crowd_match = None
+
+    @staticmethod
+    def build_encoder(ablation: FewShotAblationConfig):
+        if ablation.kate_model == "tfidf":
+            return TfidfEncoder()
+        return ProductEncoder(
+            ablation.kate_model, ablation.kate_device, ablation.kate_batch_size
+        )
 
     def build_conditions(self) -> list:
         a = self.ablation
@@ -382,7 +410,35 @@ class FewShotAblation(RecoverDistributionAlignment):
             )
             for p in a.properties
         ]
-        return sweep + props
+        crowd = [
+            ShotCondition(f"crowd_k{k}", k, source="crowd") for k in a.crowd_shot_counts
+        ]
+        return sweep + props + crowd
+
+    def crowd_shots(self, pid: str, target: str, k: int) -> pd.DataFrame:
+        seed = self.config.seed
+        if self.ablation.crowd_mode == "one_person":
+            donor = self.by_pid[self.donors[pid]]
+            donor = donor[donor["product_id"] != target]
+            return donor.iloc[
+                task_rng(seed, "shots", pid, target).permutation(len(donor))
+            ]
+        others = [p for p in self.all_pids if p != pid]
+        order = task_rng(seed, "crowd", pid, target).permutation(len(others))[:k]
+        rows = []
+        for i in order:
+            pool = self.by_pid[others[i]]
+            pool = pool[pool["product_id"] != target]
+            rows.append(
+                pool.iloc[
+                    [
+                        task_rng(seed, "crowd", pid, target, others[i]).integers(
+                            len(pool)
+                        )
+                    ]
+                ]
+            )
+        return pd.concat(rows)
 
     def select_shots(self, condition: ShotCondition, item: pd.Series) -> pd.DataFrame:
         pid, target, k = item["pid"], item["product_id"], condition.n_shots
@@ -395,13 +451,17 @@ class FewShotAblation(RecoverDistributionAlignment):
             shots = pool.iloc[
                 task_rng(seed, "synthetic", pid, target).permutation(len(pool))
             ]
-        elif condition.source == "other":
-            donor = ref[
-                (ref["pid"] == self.donors[pid]) & (ref["product_id"] != target)
-            ]
+        elif condition.source in ("other", "nearest"):
+            donor = (
+                self.donors[pid] if condition.source == "other" else self.nearest[pid]
+            )
+            donor = self.by_pid[donor]
+            donor = donor[donor["product_id"] != target]
             shots = donor.iloc[
                 task_rng(seed, "shots", pid, target).permutation(len(donor))
             ]
+        elif condition.source == "crowd":
+            shots = self.crowd_shots(pid, target, k)
         else:
             shots = own
         if condition.selection == "original":
@@ -419,6 +479,8 @@ class FewShotAblation(RecoverDistributionAlignment):
             shots["answer"] = task_rng(seed, "labels", pid, target).integers(
                 0, 2, len(shots)
             )
+        elif condition.labels == "flipped":
+            shots["answer"] = 1 - shots["answer"]
         elif condition.labels == "person":
             shots["answer"] = own["answer"].head(len(shots)).to_numpy()
         return shots
@@ -463,6 +525,7 @@ class FewShotAblation(RecoverDistributionAlignment):
             pid=pid,
             product_id=unit,
             product=item["product"],
+            product_group=item["product_group"],
             price=item["price"],
             price_ratio=item["price_ratio"],
             condition=item["condition"],
@@ -471,6 +534,7 @@ class FewShotAblation(RecoverDistributionAlignment):
             shots_used=len(shots),
             shots_purchase_rate=float(shots["answer"].mean()) if len(shots) else None,
             shot_ids="|".join(shots[id_col].astype(str)) if len(shots) else "",
+            shot_pids="|".join(shots["pid"].astype(str)) if "pid" in shots else "",
             prompt_kind=prompt.kind,
             prompt_id=prompt_id,
             value=value,
@@ -525,7 +589,49 @@ class FewShotAblation(RecoverDistributionAlignment):
         self.main_results = self.metrics.join(settings)[cols]
         self.vs_baselines = self.compare_with_baselines()
         self.property_effects = self.compare_with_reference()
+        self.crowd_match = self.match_crowd()
         return self.main_results
+
+    def summary_tables(self) -> dict:
+        return {
+            "main_results": self.main_results,
+            "property_effects": self.property_effects,
+            "crowd_match": self.crowd_match,
+            "metrics_by_group": self.group_results,
+        }
+
+    def match_crowd(self) -> pd.DataFrame:
+        m = self.metrics
+        crowd = m.loc[[c.name for c in self.conditions if c.source == "crowd"]]
+        if crowd.empty:
+            return pd.DataFrame()
+        target = "fewshot_self" if "fewshot_self" in m.index else self.reference
+        ks = self.main_results.loc[crowd.index, "n_shots"]
+        rows = []
+        for k in self.KEY_METRICS:
+            good = [
+                n
+                for n, v in zip(ks, crowd[k])
+                if not self.better(k, m.at[target, k], v)
+            ]
+            if k == "het_sd_ratio":
+                best = (crowd[k] - 1).abs().idxmin()
+            elif k in ("pattern_r", "indiv_agreement"):
+                best = crowd[k].idxmax()
+            else:
+                best = crowd[k].idxmin()
+            rows.append(
+                dict(
+                    metric=k,
+                    target=target,
+                    target_value=m.at[target, k],
+                    matched=float(bool(good)),
+                    match_shots=int(min(good)) if good else np.nan,
+                    best_crowd_shots=int(ks[best]),
+                    best_crowd_value=crowd.at[best, k],
+                )
+            )
+        return pd.DataFrame(rows).set_index("metric")
 
     @staticmethod
     def better(metric: str, value: float, other: float) -> bool:
@@ -556,7 +662,11 @@ class FewShotAblation(RecoverDistributionAlignment):
 
     def compare_with_reference(self) -> pd.DataFrame:
         m = self.metrics
-        props = [c.name for c in self.conditions if not c.name.startswith("shots_k")]
+        props = [
+            c.name
+            for c in self.conditions
+            if not c.name.startswith(("shots_k", "crowd_k"))
+        ]
         out = pd.DataFrame(
             {
                 f"{k}_change": m.loc[props, k] - m.at[self.reference, k]
@@ -590,17 +700,22 @@ class AblationReporter:
           vs_baselines.csv        each condition against each baseline and retest
           property_effects.csv    each property against the reference condition
           shots_curve.csv         main results for the number-of-shots sweep
+          crowd_curve.csv         main results for the crowd sweep
+          crowd_match.csv         fewest crowd shots matching fewshot_self, per metric
+          metrics_by_group.csv    all metrics within each product group
           condition_rates.csv, token_usage.csv, run_summary.json
         data/                     test_items.csv, synthetic_shots.xlsx, dataset_report.json
         prompts/                  one example prompt and response per condition
-        plots/                    shots_curve, property_effects, property_heterogeneity,
-                                  property_demand_curves (.png)
+        plots/                    shots_curve, crowd_curve, property_effects,
+                                  property_heterogeneity, property_demand_curves (.png)
     """
 
     STYLE = {
         "shots_k0": ("#6250d6", "X"),
         "fewshot_self": ("#1f1f1e", "*"),
         "random_labels": ("#eb6834", "s"),
+        "flipped_labels": ("#d03b3b", "x"),
+        "nearest_persona": ("#0b8f8f", "h"),
         "other_persona": ("#1baf7a", "^"),
         "kate": ("#eda100", "D"),
         "synthetic": ("#e87ba4", "v"),
@@ -659,6 +774,10 @@ class AblationReporter:
         exp.vs_baselines.to_csv(os.path.join(s, "vs_baselines.csv"), index=False)
         exp.property_effects.to_csv(os.path.join(s, "property_effects.csv"))
         self.sweep().to_csv(os.path.join(s, "shots_curve.csv"))
+        if not exp.crowd_match.empty:
+            self.sweep("crowd_k").to_csv(os.path.join(s, "crowd_curve.csv"))
+            exp.crowd_match.to_csv(os.path.join(s, "crowd_match.csv"))
+        exp.group_results.to_csv(os.path.join(s, "metrics_by_group.csv"))
         exp.condition_table().to_csv(os.path.join(s, "condition_rates.csv"))
         exp.token_usage().to_csv(os.path.join(s, "token_usage.csv"))
         self.write_json(
@@ -666,7 +785,7 @@ class AblationReporter:
             dict(
                 started_at=exp.started_at,
                 saved_at=time.strftime("%Y-%m-%d %H:%M:%S"),
-                config=asdict(self.cfg) | {"token": None},
+                config=asdict(self.cfg),
                 ablation=asdict(exp.ablation),
                 conditions=[asdict(c) for c in exp.conditions],
                 reference=exp.reference,
@@ -688,21 +807,37 @@ class AblationReporter:
         self.plot(os.path.join(out, "plots"))
         return out
 
-    def sweep(self) -> pd.DataFrame:
+    def sweep(self, prefix: str = "shots_k") -> pd.DataFrame:
         m = self.exp.main_results
-        return m[m.index.str.startswith("shots_k")].sort_values("n_shots")
+        return m[m.index.str.startswith(prefix)].sort_values("n_shots")
 
     def plot(self, folder: str) -> None:
         plt = self.pyplot()
         exp = self.exp
         props = [exp.reference] + [
-            c.name for c in exp.conditions if not c.name.startswith("shots_k")
+            c.name
+            for c in exp.conditions
+            if not c.name.startswith(("shots_k", "crowd_k"))
         ]
         m = exp.metrics
         subset = m.loc[props + [i for i in m.index if m.at[i, "type"] != "strategy"]]
+        own = ("Own decisions", self.sweep(), self.LINE)
         self.savefig(
-            self.plot_shots_curve(plt), os.path.join(folder, "shots_curve.png")
+            self.plot_curves(plt, [own], "Effect of the number of demonstrations"),
+            os.path.join(folder, "shots_curve.png"),
         )
+        if not exp.crowd_match.empty:
+            crowd = ("Other people's decisions", self.sweep("crowd_k"), "#eb6834")
+            target = exp.crowd_match["target"].iloc[0]
+            self.savefig(
+                self.plot_curves(
+                    plt,
+                    [own, crowd],
+                    f"How many other people's decisions match {target}",
+                    target,
+                ),
+                os.path.join(folder, "crowd_curve.png"),
+            )
         self.savefig(
             self.plot_metric_summary(plt, subset),
             os.path.join(folder, "property_effects.png"),
@@ -716,8 +851,8 @@ class AblationReporter:
             os.path.join(folder, "property_demand_curves.png"),
         )
 
-    def plot_shots_curve(self, plt):
-        sweep, m = self.sweep(), self.exp.metrics
+    def plot_curves(self, plt, curves: list, title: str, target: str | None = None):
+        m = self.exp.metrics
         panels = [
             ("mean_JSD", "Mean JSD (lower is better)"),
             ("het_wasserstein", "Heterogeneity distance (lower is better)"),
@@ -729,43 +864,40 @@ class AblationReporter:
             ("baseline_marginal", self.BASELINE, "--", "Marginal baseline"),
             ("human_retest", self.RETEST, ":", "Human retest"),
         ]
+        if target:
+            refs.append((target, self.INK, "-.", target))
         fig, axes = plt.subplots(1, len(panels), figsize=(4 * len(panels), 3.6))
-        x = sweep["n_shots"].to_numpy()
-        for ax, (col, title) in zip(axes, panels):
-            if col == "mean_JSD":
-                ax.fill_between(
+        for ax, (col, panel_title) in zip(axes, panels):
+            for label, sweep, color in curves:
+                x = sweep["n_shots"].to_numpy(float)
+                if col == "mean_JSD":
+                    ax.fill_between(
+                        x,
+                        sweep["JSD_CI_low"].astype(float),
+                        sweep["JSD_CI_high"].astype(float),
+                        color=color,
+                        alpha=0.15,
+                        linewidth=0,
+                    )
+                ax.plot(
                     x,
-                    sweep["JSD_CI_low"],
-                    sweep["JSD_CI_high"],
-                    color=self.LINE,
-                    alpha=0.15,
-                    linewidth=0,
+                    sweep[col].astype(float),
+                    color=color,
+                    lw=2,
+                    marker="o",
+                    ms=5,
+                    markeredgecolor="white",
+                    label=label,
                 )
-            ax.plot(
-                x,
-                sweep[col],
-                color=self.LINE,
-                lw=2,
-                marker="o",
-                ms=5,
-                markeredgecolor="white",
-                label="Few-shot (same persona)",
-            )
             for name, color, ls, label in refs:
                 if pd.notna(m.at[name, col]):
                     ax.axhline(m.at[name, col], color=color, ls=ls, lw=1.5, label=label)
             if col == "het_sd_ratio":
                 ax.axhline(1.0, color=self.INK, lw=1, ls="--")
-            ax.set_title(title, loc="left", fontsize=10)
+            ax.set_title(panel_title, loc="left", fontsize=10)
             ax.set_xlabel("Number of shots")
         axes[0].legend(fontsize=8, loc="best")
-        fig.suptitle(
-            "Effect of the number of demonstrations",
-            x=0.01,
-            ha="left",
-            fontsize=12,
-            color=self.INK,
-        )
+        fig.suptitle(title, x=0.01, ha="left", fontsize=12, color=self.INK)
         fig.tight_layout()
         return fig
 
