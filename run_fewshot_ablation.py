@@ -2,7 +2,12 @@ import os
 import pandas as pd
 from dotenv import load_dotenv
 
-from src import ExperimentConfig, FewShotAblationConfig, MultiSeedEvaluation, Twin2KDataset
+from src import (
+    ExperimentConfig,
+    FewShotAblationConfig,
+    MultiSeedEvaluation,
+    Twin2KDataset,
+)
 from src.llm_provider import LLMProvider
 
 load_dotenv()
@@ -10,13 +15,20 @@ load_dotenv()
 config = ExperimentConfig(
     n_twins=20,
     n_units=10,
-    seeds=tuple(range(10)),
+    seeds=tuple(range(5)),
 )
 ablation = FewShotAblationConfig(
     shot_counts=(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 20, 25, 30),
     property_shots=10,
-    properties=("fewshot_self", "random_labels", "flipped_labels", "other_persona",
-                "nearest_persona", "synthetic", "synthetic_person_labels"),
+    properties=(
+        "fewshot_self",
+        "random_labels",
+        "flipped_labels",
+        "other_persona",
+        "nearest_persona",
+        "synthetic",
+        "synthetic_person_labels",
+    ),
     crowd_shot_counts=(1, 2, 5, 10, 15, 20, 30, 40, 50),
     crowd_mode="many_people",
     synthetic_path="./data/synthetic_shots.xlsx",
@@ -27,7 +39,7 @@ provider = LLMProvider(
     token=os.getenv("OPENAI_KEY"),
     temperature=1,
     load_in_4bit=False,
-    reasoning_effort="medium", 
+    reasoning_effort="medium",
 )
 
 dataset = Twin2KDataset(config)
